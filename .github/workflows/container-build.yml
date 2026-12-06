@@ -80,6 +80,12 @@ on: # yamllint disable-line rule:truthy
         type: boolean
         default: true
 
+      source-date-epoch:
+        description: Optional caller-calculated commit epoch; empty uses the existing calculation.
+        required: false
+        type: string
+        default: ""
+
       # Caching
       cache-scope:
         description: Cache scope for this build
@@ -188,6 +194,7 @@ jobs:
   # Calculate SOURCE_DATE_EPOCH for reproducible builds
   calculate-source-date-epoch:
     name: Calculate SOURCE_DATE_EPOCH
+    if: inputs.source-date-epoch == ''
     runs-on: ubuntu-24.04
 
     permissions:
@@ -330,6 +337,12 @@ jobs:
       - calculate-source-date-epoch
       - metadata
       - generate-matrix
+    # A caller-provided epoch skips only the redundant calculation job.
+    if: >-
+      ${{ !cancelled() && needs.metadata.result == 'success' &&
+          needs.generate-matrix.result == 'success' &&
+          (needs.calculate-source-date-epoch.result == 'success' ||
+           (needs.calculate-source-date-epoch.result == 'skipped' && inputs.source-date-epoch != '')) }}
     runs-on: ${{ matrix.runner }}
 
     strategy:
@@ -358,6 +371,20 @@ jobs:
         with:
           disable-sudo: true
           egress-policy: audit
+
+      - name: Validate SOURCE_DATE_EPOCH
+        env:
+          SOURCE_DATE_EPOCH: ${{ inputs.source-date-epoch || needs.calculate-source-date-epoch.outputs.source-date-epoch }}
+        run: |
+          if [[ ! "$SOURCE_DATE_EPOCH" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$SOURCE_DATE_EPOCH" != 0 ]] || exit 1
+          else
+            [[ "$SOURCE_DATE_EPOCH" == 0 ]] || exit 1
+          fi
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v7.0.1
@@ -487,10 +514,7 @@ jobs:
           # On branches/PRs: intentionally use 0 (Unix epoch) so BuildKit can
           # reuse cached layers regardless of when the commit was made. Using the
           # real timestamp on dev builds would bust the cache on every commit.
-          SOURCE_DATE_EPOCH: ${{ startsWith(github.ref, 'refs/tags/') &&
-            needs.calculate-source-date-epoch.outputs.source-date-epoch != '' &&
-            needs.calculate-source-date-epoch.outputs.source-date-epoch || '0'
-            }}
+          SOURCE_DATE_EPOCH: ${{ inputs.source-date-epoch || needs.calculate-source-date-epoch.outputs.source-date-epoch }}
         with:
           annotations: ${{ needs.metadata.outputs.annotations }}
           build-args: ${{ steps.parse-args.outputs.args }}
@@ -752,7 +776,7 @@ jobs:
           fi
 
           echo "### Reproducibility Information" >> $GITHUB_STEP_SUMMARY
-          echo "**SOURCE_DATE_EPOCH:** \`${{ needs.calculate-source-date-epoch.outputs.source-date-epoch }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**SOURCE_DATE_EPOCH:** \`${{ inputs.source-date-epoch || needs.calculate-source-date-epoch.outputs.source-date-epoch }}\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "This build uses deterministic timestamps for reproducibility." >> $GITHUB_STEP_SUMMARY
           echo "Rebuilding the same commit with the same inputs should produce the same digest." >> $GITHUB_STEP_SUMMARY
